@@ -16,7 +16,7 @@ Same pattern as [`hermes-carpet/llamampere-build`](https://github.com/hermes-car
 
 - `CMAKE_BUILD_TYPE=Release`, `BASALT_MODELS=all` (all 11 builtin models, incl. `deepseek41`)
 - `CMAKE_CUDA_ARCHITECTURES=86-real` — single SASS target, no PTX/JIT, no sm_120/sm_89/sm_80 fat binary
-- `BASALT_NVTX=ON` (default), `BUILD_TESTING=OFF`, `BASALT_PYTHON_ENV=OFF` (archive ships `pyproject.toml` + `uv.lock`; `uv sync` at unpack, as upstream), `BASALT_CUDA_RUNPATH=OFF`
+- `BASALT_NVTX=ON` (default), `BUILD_TESTING=OFF`, `BASALT_PYTHON_ENV=OFF` (archive ships `pyproject.toml` + `uv.lock`; `uv sync` at unpack, as upstream), `BASALT_CUDA_RUNPATH=ON` — the build accepts `CUDA_PATH` (and `CUDAToolkit_ROOT`) as an env var, as upstream does, and bakes that toolkit's `lib64` into RUNPATH so `dlopen` finds cuBLAS there
 - `PEER_ADA=OFF`, `PEER_AMPERE=OFF` — those compile sm_120 (Blackwell) as the *main* card with Ampere as peer tier; for an sm_86 main card they are off by design (see `AGENTS.md` in upstream). `BASALT_BOLT`/`BASALT_PGO` stay OFF: BOLT needs `llvm-bolt` and PGO needs a profile run — neither is AOT-safe.
 - `ccache`, `-j 4`, 4 G swap safety net (same as llamampere-build)
 

@@ -42,6 +42,10 @@ on:
         description: 'Upstream commit to build (default: latest ampere-sm86)'
         required: false
         default: ''
+      cuda_path:
+        description: 'CUDA toolkit root (env CUDA_PATH / CUDAToolkit_ROOT at configure; cuBLAS RUNPATH is baked from it)'
+        required: false
+        default: '/usr/local/cuda-13.5'
       force:
         description: 'Build even if this upstream commit is already published'
         required: false
@@ -182,6 +186,12 @@ jobs:
           set -euo pipefail
           mkdir -p .ccache
           export CCACHE_DIR="$PWD/.ccache"
+          # Basalt accepts CUDA_PATH (and CUDAToolkit_ROOT) as an environment
+          # variable at configure: it picks nvcc + the toolkit root from it,
+          # and with BASALT_CUDA_RUNPATH=ON bakes that root's lib64 into each
+          # program's RUNPATH so dlopen finds libcublas there at run time.
+          export CUDA_PATH="${{ inputs.cuda_path || '/usr/local/cuda-13.5' }}"
+          export CUDAToolkit_ROOT="$CUDA_PATH"
           cd /tmp/upstream
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -192,7 +202,7 @@ jobs:
             -DPEER_AMPERE=OFF \
             -DBUILD_TESTING=OFF \
             -DBASALT_PYTHON_ENV=OFF \
-            -DBASALT_CUDA_RUNPATH=OFF \
+            -DBASALT_CUDA_RUNPATH=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
@@ -251,7 +261,8 @@ jobs:
           python3 tools/package_release.py --tag "v${version}" --platform linux-x64 --out /tmp/dist
           # A separate launcher script points Basalt at the CUDA lib location
           # (libcublas.so.13 / libcublasLt.so.13) at run time, so the archive
-          # carries no lib/ staging of its own.
+          # carries no lib/ staging of its own. (The build itself accepts
+          # CUDA_PATH as an env var; see the Build step.)
           mv "/tmp/dist/basalt-v${version}-linux-x64.tar.gz" "/tmp/dist/${top}-cuda13.5.tar.gz"
           ( cd /tmp/dist && sha256sum *.tar.gz > "SHA256SUMS-${LABEL}.txt" )
           ls -la /tmp/dist
