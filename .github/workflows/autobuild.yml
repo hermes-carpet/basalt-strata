@@ -230,13 +230,13 @@ jobs:
           cd /tmp/upstream
           {
             echo "## Linux structural checks"
-            echo "- basalt: $(file build/bin/basalt | cut -d: -f2- | xargs)"
-            cuobjdump -sass build/bin/basalt > /tmp/sass.txt 2>/dev/null || true
-            echo "- SASS archs in build/bin/basalt:"
+            echo "- basalt: $(file bin/basalt | cut -d: -f2-)"
+            cuobjdump -sass bin/basalt > /tmp/sass.txt 2>/dev/null || true
+            echo "- SASS archs in bin/basalt:"
             grep -oE 'arch = sm_[0-9]+' /tmp/sass.txt | sort -u | sed 's/^/  /' || echo "  (no arch lines matched)"
             rm -f /tmp/sass.txt
             echo "- optimization flag strings compiled into the binaries:"
-            strings build/bin/basalt build/bin/basalt-bench build/bin/basalt-device build/bin/basalt-vision > /tmp/allsyms.txt 2>/dev/null || true
+            strings bin/basalt bin/basalt-bench bin/basalt-device bin/basalt-vision > /tmp/allsyms.txt 2>/dev/null || true
             for s in --gpu-mode --spec --ple-io dspark deepseek41; do
               if grep -q -- "$s" /tmp/allsyms.txt; then
                 echo "  [ok] $s"
