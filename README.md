@@ -4,7 +4,7 @@ Standalone build pipeline for [dunkman/Basalt-Ampere](https://github.com/dunkman
 
 This repo holds **no source**. It is home to one GitHub Actions workflow:
 
-- **`.github/workflows/autobuild.yml`** — daily poll of upstream `ampere-sm86`; when it moves (or on a forced dispatch) it clones upstream, builds `bin/basalt` (+ `basalt-bench`, `basalt-device`, `basalt-vision`) with **all models and all Ampere optimizations on**, and publishes a GitHub Release with **bundled** (ships `libcublas.so.13`/`libcublasLt.so.13` under `lib/`) and **system** (binaries only) variants.
+- **`.github/workflows/autobuild.yml`** — daily poll of upstream `ampere-sm86`; when it moves (or on a forced dispatch) it clones upstream, builds `bin/basalt` (+ `basalt-bench`, `basalt-device`, `basalt-vision`) with **all models and all Ampere optimizations on**, and publishes a GitHub Release with the `package_release.py` archive.
 
 `.github/upstream-sha` tracks the last published upstream commit (the build job clones upstream directly — it never uses this repo's tree as source).
 
@@ -25,8 +25,8 @@ Structural checks (no GPU on runners): SASS is `sm_86` only, `builtin_models.inc
 ## Run (DeepSeek-V4.1-Flash-1214, from the research session)
 
 ```sh
-tar xzf basalt-strata-<label>-linux-x64-sm86-cuda13.5.tar.gz   # bundled variant
-cd basalt-strata-<label>-linux-x64-sm86
+tar xzf basalt-strata-<label>-linux-x64-sm86-cuda13.5.tar.gz   # top dir: basalt-v<version>-linux-x64
+cd basalt-v*-linux-x64
 uv sync                                   # Python 3.12+, 9 pinned deps, ~85 MiB .venv
 bin/basalt doctor
 # XBY Uncensored UD-IQ1_M Basalt pack (~260 GB, DSpark drafter included):
@@ -36,4 +36,4 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-XBY-Uncensored-UD-IQ1_M.basalt \
 
 `--gpu-mode split` (not `peer`) — the dual-3090 run measured ~2,000 prefill / 46 decode at `UD-Q2_K_XL` with 256 GB RAM; on 96 GB / x8/x8 expect roughly 800–1,500 prefill / 25–45 decode with DSpark. Keep the `.basalt` pack on NVMe; the Python server is a thin HTTP shim over the native C++/CUDA engine (no PyTorch/Transformers/Triton).
 
-The system variant (`...-system.tar.gz`) needs the host's own CUDA 13.5 `libcublas.so.13`/`libcublasLt.so.13` on the loader path; the bundled variant ships them in `lib/` (found via `$ORIGIN/lib` RUNPATH).
+The archive carries no CUDA libs of its own — a separate launcher script points Basalt at the CUDA lib location (`libcublas.so.13`/`libcublasLt.so.13`) at run time.

@@ -23,11 +23,9 @@
 # main card with Ampere as peer tier, not an sm_86 main card. BASALT_BOLT /
 # BASALT_PGO stay OFF: BOLT needs llvm-bolt, PGO needs a profile run.
 #
-# Two variants per SM, split by how CUDA is supplied:
-#   - bundled:  package_release.py archive + CUDA runtime libs (libcublas /
-#               libcublasLt in lib/) -- the host needs only the NVIDIA driver;
-#   - system:   the package_release.py archive as-is -- the host supplies its
-#               own CUDA toolkit/runtime.
+# A separate launcher script points Basalt at the CUDA lib location
+# (libcublas.so.13 / libcublasLt.so.13) at run time, so the archive is just
+# upstream's package_release.py output renamed to the build label.
 #
 # Runner notes: Linux uses the cuda "base" image + pinned components (~1 GB vs
 # the ~5 GB devel image). Build is -j 4 + a best-effort 4G swap net.
@@ -187,8 +185,6 @@ jobs:
           cd /tmp/upstream
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_RPATH='$ORIGIN:$ORIGIN/lib' \
-            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DCMAKE_CUDA_ARCHITECTURES="${SM}-real" \
             -DBASALT_MODELS=all \
             -DBASALT_NVTX=ON \
@@ -244,7 +240,7 @@ jobs:
           grep -q 'arch = sm_86' "$GITHUB_WORKSPACE/checks-linux.txt"
           ! grep -qE 'arch = sm_(120|121|89|80)\b' "$GITHUB_WORKSPACE/checks-linux.txt"
 
-      - name: Package (bundled + system variants)
+      - name: Package
         run: |
           set -euo pipefail
           cd /tmp/upstream
@@ -253,15 +249,10 @@ jobs:
           top="basalt-strata-${LABEL}-linux-x64-sm${SM}"
           mkdir -p /tmp/dist
           python3 tools/package_release.py --tag "v${version}" --platform linux-x64 --out /tmp/dist
-          # system variant: the archive as-is, renamed to the build label
-          mv "/tmp/dist/basalt-v${version}-linux-x64.tar.gz" "/tmp/dist/${top}-cuda13.5-system.tar.gz"
-          # bundled variant: same archive + CUDA 13.5 cuBLAS runtime libs in lib/
-          mkdir -p /tmp/dist/stage && tar -xzf "/tmp/dist/${top}-cuda13.5-system.tar.gz" -C /tmp/dist/stage
-          stage_dir=$(find /tmp/dist/stage -maxdepth 1 -mindepth 1 -type d | head -1)
-          mkdir -p "$stage_dir/lib"
-          cp -L /usr/local/cuda/lib64/libcublas.so.13 "$stage_dir/lib/"
-          cp -L /usr/local/cuda/lib64/libcublasLt.so.13 "$stage_dir/lib/"
-          tar -czf "/tmp/dist/${top}-cuda13.5.tar.gz" --transform "s,^${stage_dir##*/},${top}," -C /tmp/dist/stage .
+          # A separate launcher script points Basalt at the CUDA lib location
+          # (libcublas.so.13 / libcublasLt.so.13) at run time, so the archive
+          # carries no lib/ staging of its own.
+          mv "/tmp/dist/basalt-v${version}-linux-x64.tar.gz" "/tmp/dist/${top}-cuda13.5.tar.gz"
           ( cd /tmp/dist && sha256sum *.tar.gz > "SHA256SUMS-${LABEL}.txt" )
           ls -la /tmp/dist
 
@@ -320,10 +311,9 @@ jobs:
             echo "All 11 builtin models (incl. deepseek41 / DeepSeek-V4.1-Flash) / Release / BASALT_NVTX=ON / DSpark drafting / --gpu-mode split (dual-GPU) / --ple-io direct"
             echo
             echo "## Variants (per SM, Linux only)"
-            echo "- \`...-linux-x64-sm86-cuda13.5.tar.gz\`: **bundled** -- ships libcublas/libcublasLt in \`lib/\`; the host needs only the NVIDIA driver (R580+; CUDA 13.5 targets R620)."
-            echo "- \`...-system.tar.gz\`: **system CUDA** -- binaries only; the host supplies its own CUDA 13.5 toolkit/runtime."
+            echo "- \`...-linux-x64-sm86-cuda13.5.tar.gz\`: **system CUDA** -- binaries only; a separate launcher script points Basalt at the CUDA 13.5 \`libcublas.so.13\`/\`libcublasLt.so.13\` location at run time."
             echo
-            echo "Binaries carry RUNPATH \`\$ORIGIN:\$ORIGIN/lib\`; the archive ships pyproject.toml + uv.lock -- run \`uv sync\` at unpack."
+            echo "The archive ships pyproject.toml + uv.lock -- run \`uv sync\` at unpack."
             echo
             echo "## Usage (DeepSeek-V4.1-Flash-1214)"
             echo '```'
