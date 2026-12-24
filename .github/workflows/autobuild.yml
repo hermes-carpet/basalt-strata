@@ -1,0 +1,389 @@
+# Auto-build Basalt-Ampere (dunkman/Basalt-Ampere @ ampere-sm86) for Ampere
+# sm_86 and publish slim Linux binaries (basalt + basalt-bench + basalt-device
+# + basalt-vision) as a GitHub Release.
+#
+# Same pattern as hermes-carpet/llamampere-build and hermes-carpet/UnbiasedStrata:
+#   - a daily poll of upstream ampere-sm86; it only builds when upstream moved
+#     past the last PUBLISHED commit (.github/upstream-sha), or on a manual/
+#     forced dispatch;
+#   - a build that fails publishes nothing -- the last good release stays;
+#   - on success, the new .github/upstream-sha is committed as hermes-carpet.
+#     This is a standalone BUILD repo, NOT a fork of Basalt-Ampere: it holds no
+#     source -- the build job clones upstream directly. So success only records
+#     which upstream SHA was last published; it never pulls upstream source into
+#     this repo. (That state self-commit is also the keepalive: GitHub disables
+#     cron workflows after 60 days without repo activity; a quiet upstream gets
+#     an explicit keepalive commit after 45 days);
+#   - any failure opens (or comments on) one issue labelled `auto-build`; the
+#     next green run closes it.
+#
+# All optimizations on: Release, BASALT_MODELS=all (every builtin model incl.
+# deepseek41), single sm_86 -real SASS target (no PTX, no sm_120/sm_89/sm_80),
+# BASALT_NVTX=ON. PEER_ADA/PEER_AMPERE stay OFF -- they compile sm_120 as the
+# main card with Ampere as peer tier, not an sm_86 main card. BASALT_BOLT /
+# BASALT_PGO stay OFF: BOLT needs llvm-bolt, PGO needs a profile run.
+#
+# Two variants per SM, split by how CUDA is supplied:
+#   - bundled:  package_release.py archive + CUDA runtime libs (libcublas /
+#               libcublasLt in lib/) -- the host needs only the NVIDIA driver;
+#   - system:   the package_release.py archive as-is -- the host supplies its
+#               own CUDA toolkit/runtime.
+#
+# Runner notes: Linux uses the cuda "base" image + pinned components (~1 GB vs
+# the ~5 GB devel image). Build is -j 4 + a best-effort 4G swap net.
+# CUDA 13.5.1 (not upstream release.yml's 13.0.2): same as llamampere-build.
+
+name: autobuild
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_sha:
+        description: 'Upstream commit to build (default: latest ampere-sm86)'
+        required: false
+        default: ''
+      force:
+        description: 'Build even if this upstream commit is already published'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: autobuild
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: dunkman/Basalt-Ampere
+  UPSTREAM_BRANCH: ampere-sm86
+  ISSUE_LABEL: auto-build
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      build_sha: ${{ steps.check.outputs.build_sha }}
+      label: ${{ steps.check.outputs.label }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Resolve upstream commit and compare with last published
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_SHA: ${{ inputs.upstream_sha }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          ref="${INPUT_SHA:-$UPSTREAM_BRANCH}"
+          json=""
+          for i in 1 2 3; do
+            json=$(gh api "repos/$UPSTREAM_REPO/commits/$ref" 2>/dev/null) && break
+            echo "attempt $i: could not resolve $ref; retrying in 15s"; sleep 15
+          done
+          [ -n "$json" ] || { echo "::error::cannot resolve $UPSTREAM_REPO@$ref"; exit 1; }
+          sha=$(jq -r .sha <<<"$json")
+          day=$(jq -r .commit.committer.date <<<"$json" | cut -c1-10 | tr -d -)
+          published=$(cat .github/upstream-sha 2>/dev/null || true)
+          echo "upstream $ref = $sha ($day); last published = ${published:-<none>}"
+          echo "build_sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "label=${day}-${sha:0:7}" >> "$GITHUB_OUTPUT"
+          if [ "$sha" = "$published" ] && [ "$FORCE" != "true" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"; echo "Already published; nothing to build."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Keepalive commit if the repo has been quiet for 45 days
+        if: steps.check.outputs.changed == 'false'
+        run: |
+          set -euo pipefail
+          age=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+          echo "last commit on main: ${age} days ago"
+          [ "$age" -ge 45 ] || exit 0
+          date -u +%FT%TZ > .github/keepalive
+          git config user.name  "hermes-carpet"
+          git config user.email "hermes-carpet@users.noreply.github.com"
+          git add .github/keepalive
+          git commit -m "keepalive: upstream quiet for ${age} days"
+          git push
+
+  build-linux:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    container: nvidia/cuda:13.5.1-base-ubuntu24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sm: ['86']
+    env:
+      BUILD_SHA: ${{ needs.check.outputs.build_sha }}
+      LABEL: ${{ needs.check.outputs.label }}
+      SM: ${{ matrix.sm }}
+    steps:
+      - name: Install git
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git
+
+      - name: Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@v6
+
+      - name: Fetch upstream at ${{ needs.check.outputs.build_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/upstream && cd /tmp/upstream
+          git init -q
+          git remote add origin "https://github.com/$UPSTREAM_REPO"
+          git fetch -q --depth 1 origin "$BUILD_SHA"
+          git checkout -q FETCH_HEAD
+          echo "building $(git rev-parse HEAD)"
+
+      - name: Dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build libssl-dev jq ccache file python3 \
+            cuda-nvcc-13-5 cuda-cudart-dev-13-5 libcublas-dev-13-5 \
+            cuda-nvrtc-dev-13-5 cuda-cccl-13-5 cuda-cuobjdump-13-5
+          ln -sfn /usr/local/cuda-13.5 /usr/local/cuda
+          echo "CUDA_HOME=/usr/local/cuda" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+          command -v nvcc >/dev/null 2>&1 || { echo "::error::nvcc not found after component install"; exit 1; }
+          nvcc --version
+
+      - name: ccache key
+        id: tc
+        run: echo "key=ccache-linux-sm${SM}-${BUILD_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ${{ steps.tc.outputs.key }}
+          restore-keys: ccache-linux-sm${SM}-
+
+      - name: "Build (all models, sm_86-real, all optimizations on)"
+        run: |
+          set -euo pipefail
+          mkdir -p .ccache
+          export CCACHE_DIR="$PWD/.ccache"
+          cd /tmp/upstream
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN:$ORIGIN/lib' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="${SM}-real" \
+            -DBASALT_MODELS=all \
+            -DBASALT_NVTX=ON \
+            -DPEER_ADA=OFF \
+            -DPEER_AMPERE=OFF \
+            -DBUILD_TESTING=OFF \
+            -DBASALT_PYTHON_ENV=OFF \
+            -DBASALT_CUDA_RUNPATH=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          sudo fallocate -l 4G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 2>/dev/null || true
+          sudo chmod 600 /swapfile 2>/dev/null || true
+          sudo swapon /swapfile 2>/dev/null || true
+          free -h
+          cmake --build build -j 4
+          # every model registered (upstream release.yml gate)
+          want=$(sed -n 's/^set(BASALT_BUILTIN_MODELS \(.*\))/ \1/p' cmake/models.cmake | tr ' ' '\n' | sed 's/^ *//' | grep -v '^$' | sort)
+          have=$(grep -o 'BASALT_BUILT_MODEL([^)]*)' build/generated/builtin_models.inc | sed 's/BASALT_BUILT_MODEL(//; s/)//' | sort)
+          [ -n "$want" ] && [ "$want" = "$have" ] || { echo "models registered [${have//$'\n'/ }], not every model [${want//$'\n'/ }]"; exit 1; }
+          echo "all models registered: $(echo $have | tr '\n' ' ')"
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.tc.outputs.key }}
+
+      - name: Structural checks (no GPU on the runner)
+        run: |
+          set -euo pipefail
+          cd /tmp/upstream
+          {
+            echo "## Linux structural checks"
+            echo "- basalt: $(file build/bin/basalt | cut -d: -f2- | xargs)"
+            cuobjdump -sass build/bin/basalt > /tmp/sass.txt 2>/dev/null || true
+            echo "- SASS archs in build/bin/basalt:"
+            grep -oE 'arch = sm_[0-9]+' /tmp/sass.txt | sort -u | sed 's/^/  /' || echo "  (no arch lines matched)"
+            rm -f /tmp/sass.txt
+            echo "- optimization flag strings compiled into the binaries:"
+            strings build/bin/basalt build/bin/basalt-bench build/bin/basalt-device build/bin/basalt-vision > /tmp/allsyms.txt 2>/dev/null || true
+            for s in --gpu-mode --spec --ple-io dspark deepseek41; do
+              if grep -q -- "$s" /tmp/allsyms.txt; then
+                echo "  [ok] $s"
+              else
+                echo "  [MISSING] $s"
+              fi
+            done
+            echo "- models registered: $(tr -d '\r' < build/generated/builtin_models.inc | grep -c '^BASALT_BUILT_MODEL')"
+          } > "$GITHUB_WORKSPACE/checks-linux.txt"
+          cat "$GITHUB_WORKSPACE/checks-linux.txt"
+          grep -q 'arch = sm_86' "$GITHUB_WORKSPACE/checks-linux.txt"
+          ! grep -qE 'arch = sm_(120|121|89|80)\b' "$GITHUB_WORKSPACE/checks-linux.txt"
+
+      - name: Package (bundled + system variants)
+        run: |
+          set -euo pipefail
+          cd /tmp/upstream
+          version=$(sed -n 's/^project(basalt VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          [ -n "$version" ] || { echo "::error::could not read basalt version from CMakeLists.txt"; exit 1; }
+          top="basalt-strata-${LABEL}-linux-x64-sm${SM}"
+          mkdir -p /tmp/dist
+          python3 tools/package_release.py --tag "v${version}" --platform linux-x64 --out /tmp/dist
+          # system variant: the archive as-is, renamed to the build label
+          mv "/tmp/dist/basalt-v${version}-linux-x64.tar.gz" "/tmp/dist/${top}-cuda13.5-system.tar.gz"
+          # bundled variant: same archive + CUDA 13.5 cuBLAS runtime libs in lib/
+          mkdir -p /tmp/dist/stage && tar -xzf "/tmp/dist/${top}-cuda13.5-system.tar.gz" -C /tmp/dist/stage
+          stage_dir=$(find /tmp/dist/stage -maxdepth 1 -mindepth 1 -type d | head -1)
+          mkdir -p "$stage_dir/lib"
+          cp -L /usr/local/cuda/lib64/libcublas.so.13 "$stage_dir/lib/"
+          cp -L /usr/local/cuda/lib64/libcublasLt.so.13 "$stage_dir/lib/"
+          tar -czf "/tmp/dist/${top}-cuda13.5.tar.gz" --transform "s,^${stage_dir##*/},${top}," -C /tmp/dist/stage .
+          ( cd /tmp/dist && sha256sum *.tar.gz > "SHA256SUMS-${LABEL}.txt" )
+          ls -la /tmp/dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux-sm${{ matrix.sm }}
+          path: |
+            /tmp/dist/*.tar.gz
+            /tmp/dist/SHA256SUMS-*.txt
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-linux-sm${{ matrix.sm }}
+          path: checks-linux.txt
+          if-no-files-found: warn
+
+  publish:
+    needs: [check, build-linux]
+    runs-on: ubuntu-24.04
+    env:
+      BUILD_SHA: ${{ needs.check.outputs.build_sha }}
+      LABEL: ${{ needs.check.outputs.label }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'pkg-*'
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create / update the release
+        run: |
+          set -euo pipefail
+          tag="basalt-strata-${LABEL}"
+          mapfile -t files < <(find artifacts -name '*.tar.gz' -o -name '*.zip' -o -name 'SHA256SUMS-*.txt' | sort)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no packages to publish"; exit 1; }
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "Basalt Strata ${LABEL}" --notes "placeholder" --latest
+          fi
+          gh release upload "$tag" "${files[@]}" --clobber
+          assets=$(gh release view "$tag" --json assets --jq '.assets[].name' | sort)
+          {
+            echo "Slim AOT build of [\`$UPSTREAM_REPO\`@\`${BUILD_SHA:0:12}\`](https://github.com/$UPSTREAM_REPO/commit/$BUILD_SHA) -- Ampere sm_86, CUDA 13.5.1, all models."
+            echo
+            echo "## GPU family"
+            echo "- \`sm86\`: Ampere compute 8.6 -- RTX 30-series (3070-3090 Ti). Single -real SASS target."
+            echo
+            echo "## Compiled in (all optimizations on)"
+            echo "All 11 builtin models (incl. deepseek41 / DeepSeek-V4.1-Flash) / Release / BASALT_NVTX=ON / DSpark drafting / --gpu-mode split (dual-GPU) / --ple-io direct"
+            echo
+            echo "## Variants (per SM, Linux only)"
+            echo "- \`...-linux-x64-sm86-cuda13.5.tar.gz\`: **bundled** -- ships libcublas/libcublasLt in \`lib/\`; the host needs only the NVIDIA driver (R580+; CUDA 13.5 targets R620)."
+            echo "- \`...-system.tar.gz\`: **system CUDA** -- binaries only; the host supplies its own CUDA 13.5 toolkit/runtime."
+            echo
+            echo "Binaries carry RUNPATH \`\$ORIGIN:\$ORIGIN/lib\`; the archive ships pyproject.toml + uv.lock -- run \`uv sync\` at unpack."
+            echo
+            echo "## Usage (DeepSeek-V4.1-Flash-1214)"
+            echo '```'
+            echo "tar xzf basalt-strata-${LABEL}-linux-x64-sm86-cuda13.5.tar.gz && cd basalt-strata-${LABEL}-linux-x64-sm86"
+            echo "uv sync"
+            echo "bin/basalt doctor"
+            echo "bin/basalt serve DeepSeek-V4.1-Flash-1214-XBY-Uncensored-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode split"
+            echo '```'
+            echo
+            echo "## Assets"
+            sed 's/^/- `/; s/$/`/' <<<"$assets"
+            echo
+            echo "_Not GPU-tested in CI (no GPU on GitHub runners): structural checks (SASS arch, models, flag strings) only._"
+          } > notes.md
+          gh release edit "$tag" --notes-file notes.md
+
+      - name: Record the published upstream SHA (commit as hermes-carpet)
+        run: |
+          set -euo pipefail
+          git config user.name  "hermes-carpet"
+          git config user.email "hermes-carpet@users.noreply.github.com"
+          echo "$BUILD_SHA" > .github/upstream-sha
+          git add .github/upstream-sha
+          git commit -m "autobuild: published basalt-strata-${LABEL}" || echo "upstream-sha unchanged"
+          git push origin HEAD:main
+
+      - name: Close open auto-build issues
+        run: |
+          for n in $(gh issue list --state open --label "$ISSUE_LABEL" --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "Fixed: [run ${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) published \`basalt-strata-${LABEL}\`."
+          done
+
+  report-failure:
+    needs: [check, build-linux, publish]
+    if: always() && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BUILD_SHA: ${{ needs.check.outputs.build_sha }}
+    steps:
+      - name: Open or comment on the auto-build issue
+        run: |
+          set -euo pipefail
+          gh label create "$ISSUE_LABEL" --repo "$GITHUB_REPOSITORY" --color d93f0b \
+            --description "Automated Basalt Strata build needs attention" 2>/dev/null || true
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          failed=$(gh run view "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --json jobs \
+                    --jq '.jobs[] | select(.conclusion=="failure") | "- \(.name)"')
+          marker="<!-- auto-build:${BUILD_SHA:-unresolved}:${{ needs.check.result }}${{ needs.build-linux.result }}${{ needs.publish.result }} -->"
+          body=$(printf 'The autobuild failed for upstream `%s`.\n\nRun: %s\n\nFailed jobs:\n%s\n\nJob results: check=%s build-linux=%s publish=%s\n\n%s\n' \
+                  "${BUILD_SHA:-<unresolved>}" "$run_url" "$failed" \
+                  "${{ needs.check.result }}" "${{ needs.build-linux.result }}" "${{ needs.publish.result }}" "$marker")
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label "$ISSUE_LABEL" --json number --jq '.[0].number // empty')
+          if [ -n "$open" ]; then
+            if gh issue view "$open" --repo "$GITHUB_REPOSITORY" --comments --json body,comments \
+                 --jq '[.body] + [.comments[].body] | join("\n")' | grep -qF "$marker"; then
+              echo "Already reported on #$open"; exit 0
+            fi
+            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label "$ISSUE_LABEL" \
+              --title "Autobuild failing (upstream ${BUILD_SHA:0:12})" --body "$body"
+          fi
