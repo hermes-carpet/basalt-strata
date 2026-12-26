@@ -27,7 +27,7 @@ Structural checks (no GPU on runners): SASS is `sm_86` only, `builtin_models.inc
 ```sh
 tar xzf basalt-strata-<label>-linux-x64-sm86-cuda13.5.tar.gz   # top dir: basalt-v<version>-linux-x64
 cd basalt-v*-linux-x64
-uv sync                                   # Python 3.12+, 9 pinned deps, ~85 MiB .venv
+uv sync                                   # Python 3.12+, 9 pinned deps, ~85 MiB .venv (or apt, below)
 bin/basalt doctor
 # XBY Uncensored UD-IQ1_M Basalt pack (~260 GB, DSpark drafter included):
 bin/basalt serve DeepSeek-V4.1-Flash-1214-XBY-Uncensored-UD-IQ1_M.basalt \
@@ -37,3 +37,11 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-XBY-Uncensored-UD-IQ1_M.basalt \
 `--gpu-mode split` (not `peer`) — the dual-3090 run measured ~2,000 prefill / 46 decode at `UD-Q2_K_XL` with 256 GB RAM; on 96 GB / x8/x8 expect roughly 800–1,500 prefill / 25–45 decode with DSpark. Keep the `.basalt` pack on NVMe; the Python server is a thin HTTP shim over the native C++/CUDA engine (no PyTorch/Transformers/Triton).
 
 The archive carries no CUDA libs of its own — a separate launcher script points Basalt at the CUDA lib location (`libcublas.so.13`/`libcublasLt.so.13`) at run time.
+
+**Skip uv/venv (Debian 13, system Python):** `/usr/bin/python3` is apt's `python3-minimal` (3.13.5, `EXTERNALLY-MANAGED`). The shim is light — `bin/basalt` uses `.venv/bin/python` if present, else `python3` (`--python` overrides), and `serve/` only imports `jinja2`/`psutil` always (`PIL`/`pypdf` lazily for vision/PDF). `basalt doctor` already tolerates version drift for an externally-managed interpreter (only missing packages fail), so:
+
+```sh
+sudo apt-get install -y python3 python3-jinja2 python3-psutil python3-pil python3-pypdf \
+  python3-numpy python3-yaml python3-tqdm python3-regex python3-markupsafe
+bin/basalt doctor && bin/basalt serve ...
+```
